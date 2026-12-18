@@ -4,353 +4,145 @@ import json
 import os
 import random
 import sqlite3
-import time
 from threading import Thread
+from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from flask import Flask
 
-# =========================================================
-# 1. 환경설정 및 채널/보안 상수
-# =========================================================
-DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
-DB_PATH = os.getenv("DB_PATH", "vip_bot.db").strip() or "vip_bot.db"
-SONGS_FILE = os.getenv("SONGS_FILE", "songs.json").strip() or "songs.json"
-HISTORY_FILE = (
-    os.getenv("HISTORY_FILE", "recommend_history.json").strip()
-    or "recommend_history.json"
+KST = ZoneInfo("Asia/Seoul")
+
+# 1. 렌더 포트 에러 방지용 웹 서버 (Flask)
+app = Flask("")
+
+
+@app.route("/")
+@app.route("/health")
+def home():
+    return "VIP Bot is alive and running!", 200
+
+
+def run_flask():
+    port = int((os.getenv("PORT", "8080") or "8080").strip())
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+
+def keep_alive():
+    t = Thread(target=run_flask, daemon=True)
+    t.start()
+
+
+# ----------------- 환경설정 & 디스코드 봇 설정 -----------------
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+CHANNEL_ID = int((os.getenv("CHANNEL_ID", "1566416489270087843") or "1566416489270087843").strip())
+WELCOME_CHANNEL_ID = int(
+    (os.getenv("WELCOME_CHANNEL_ID", "1566415614057127936") or "1566415614057127936").strip()
 )
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("DISCORD_TOKEN") or "").strip()
 
-WELCOME_CHANNEL_ID = 1566415614057127936
-RECOMMEND_CHANNEL_ID = 1566416489270087843
+DB_PATH = (os.getenv("DB_PATH", "vip_bot.db") or "vip_bot.db").strip()
+SONGS_FILE = (os.getenv("SONGS_FILE", "songs.json") or "songs.json").strip()
+HISTORY_FILE = (os.getenv("HISTORY_FILE", "history.json") or "history.json").strip()
 
-UNLOCK_PASSWORD = os.getenv("BOT_UNLOCK_PASSWORD", "").strip()
-OWNER_USER_ID = int((os.getenv("OWNER_USER_ID", "0") or "0").strip())
-
-_allowed_raw = os.getenv("ALLOWED_GUILD_IDS", "").strip()
+UNLOCK_PASSWORD = (os.getenv("BOT_UNLOCK_PASSWORD") or "").strip()
 ALLOWED_GUILD_IDS: set[int] = {
-    int(x.strip()) for x in _allowed_raw.split(",") if x.strip().isdigit()
+    int(x.strip())
+    for x in (os.getenv("ALLOWED_GUILD_IDS") or "").split(",")
+    if x.strip().isdigit()
 }
-
-SYNC_COMMANDS_ON_READY = os.getenv("SYNC_COMMANDS_ON_READY", "false").strip().lower() in {
+SYNC_COMMANDS_ON_READY = (os.getenv("SYNC_COMMANDS_ON_READY", "false") or "").strip().lower() in {
     "1",
     "true",
     "yes",
 }
 
-MAX_FAILED_ATTEMPTS = 5
-LOCKOUT_SECONDS = 300  # 5분
+# SQLite 영구 DB 세팅
+db_conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+db_cursor = db_conn.cursor()
 
-KST = datetime.timezone(datetime.timedelta(hours=9))
+db_cursor.execute(
+    """
+CREATE TABLE IF NOT EXISTS work_records (
+    user_id INTEGER PRIMARY KEY,
+    start_time TEXT,
+    away_start TEXT,
+    total_away_seconds INTEGER
+)
+"""
+)
 
-# =========================================================
-# 2. Keep-Alive 웹 서버 (Render 무료 슬립 대응)
-# =========================================================
-web_app = Flask(__name__)
+db_cursor.execute(
+    """
+CREATE TABLE IF NOT EXISTS warnings (
+    user_id INTEGER PRIMARY KEY,
+    warning_count INTEGER
+)
+"""
+)
 
-
-@web_app.route("/")
-@web_app.route("/health")
-def home():
-    return "VIP Bot is alive and running!", 200
-
-
-def run_web():
-    port = int((os.getenv("PORT", "10000") or "10000").strip())
-    web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
-
-
-def keep_alive():
-    t = Thread(target=run_web, daemon=True)
-    t.start()
-
-
-# =========================================================
-# 3. SQLite 영구 DB 초기화 및 인증/관리 헬퍼
-# =========================================================
-def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS unlocked_guilds (
-                guild_id INTEGER PRIMARY KEY,
-                unlocked_by INTEGER NOT NULL,
-                unlocked_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS work_records (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT NOT NULL,
-                status TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS warnings (
-                user_id INTEGER PRIMARY KEY,
-                count INTEGER NOT NULL DEFAULT 0
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS warning_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
-                moderator_id INTEGER NOT NULL,
-                action TEXT NOT NULL,
-                reason TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS votes (
-                user_id INTEGER PRIMARY KEY,
-                member_name TEXT NOT NULL
-            )
-            """
-        )
-        conn.commit()
+db_cursor.execute(
+    """
+CREATE TABLE IF NOT EXISTS unlocked_guilds (
+    guild_id INTEGER PRIMARY KEY,
+    unlocked_by INTEGER NOT NULL,
+    unlocked_at TEXT NOT NULL
+)
+"""
+)
+db_conn.commit()
 
 
 def is_guild_unlocked(guild_id: int) -> bool:
     if ALLOWED_GUILD_IDS and guild_id in ALLOWED_GUILD_IDS:
         return True
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM unlocked_guilds WHERE guild_id = ?", (guild_id,)
-        ).fetchone()
-        return row is not None
+    row = db_cursor.execute(
+        "SELECT 1 FROM unlocked_guilds WHERE guild_id = ?", (guild_id,)
+    ).fetchone()
+    return row is not None
 
 
 def unlock_guild(guild_id: int, user_id: int):
-    now_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO unlocked_guilds (guild_id, unlocked_by, unlocked_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(guild_id) DO UPDATE SET
-                unlocked_by = excluded.unlocked_by,
-                unlocked_at = excluded.unlocked_at
-            """,
-            (guild_id, user_id, now_str),
-        )
-        conn.commit()
+    now_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+    db_cursor.execute(
+        """
+        INSERT INTO unlocked_guilds (guild_id, unlocked_by, unlocked_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(guild_id) DO UPDATE SET
+            unlocked_by = excluded.unlocked_by,
+            unlocked_at = excluded.unlocked_at
+        """,
+        (guild_id, user_id, now_str),
+    )
+    db_conn.commit()
 
 
 def verify_password(plain: str) -> bool:
     if not UNLOCK_PASSWORD:
         return False
-    candidate = (plain or "").strip()
     return hmac.compare_digest(
-        candidate.encode("utf-8"), UNLOCK_PASSWORD.encode("utf-8")
-    )
-
-
-failed_attempts: dict[int, list[float]] = {}
-
-
-def record_failed_attempt(guild_id: int) -> int:
-    now = time.monotonic()
-    history = [
-        t for t in failed_attempts.get(guild_id, []) if now - t < LOCKOUT_SECONDS
-    ]
-    history.append(now)
-    failed_attempts[guild_id] = history
-    return len(history)
-
-
-def remaining_lockout_seconds(guild_id: int) -> int:
-    now = time.monotonic()
-    history = [
-        t for t in failed_attempts.get(guild_id, []) if now - t < LOCKOUT_SECONDS
-    ]
-    failed_attempts[guild_id] = history
-    if len(history) < MAX_FAILED_ATTEMPTS:
-        return 0
-    oldest = history[0]
-    return max(1, int(LOCKOUT_SECONDS - (now - oldest)))
-
-
-def add_warning_log(
-    guild_id: int, user_id: int, mod_id: int, action: str, reason: str
-):
-    now_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO warning_logs (guild_id, user_id, moderator_id, action, reason, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (guild_id, user_id, mod_id, action, reason, now_str),
-        )
-        conn.commit()
-
-
-def get_warning_count(user_id: int) -> int:
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute(
-            "SELECT count FROM warnings WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        return int(row[0]) if row else 0
-
-
-def set_warning_count(user_id: int, count: int):
-    count = max(0, count)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO warnings (user_id, count) VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET count = excluded.count
-            """,
-            (user_id, count),
-        )
-        conn.commit()
-
-
-# =========================================================
-# 4. 빅뱅 팬덤 데이터 (옛날 곡 이력/임베드 양식 + 퀴즈 30문제 + 투표)
-# =========================================================
-DEFAULT_SONGS = [
-    {"title": "거짓말", "url": ""},
-    {"title": "하루하루", "url": ""},
-    {"title": "FANTASTIC BABY", "url": ""},
-    {"title": "뱅뱅뱅 (BANG BANG BANG)", "url": ""},
-    {"title": "봄여름가을겨울 (Still Life)", "url": ""},
-    {"title": "POWER", "url": ""},
-    {"title": "HOME SWEET HOME", "url": ""},
-    {"title": "TOO BAD", "url": ""},
-    {"title": "눈, 코, 입", "url": ""},
-    {"title": "날개 (DAESUNG)", "url": ""},
-]
-
-
-def load_songs() -> list[dict]:
-    if os.path.exists(SONGS_FILE):
-        with open(SONGS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, list) and data:
-                return data
-    return DEFAULT_SONGS
-
-
-def load_history() -> list[str]:
-    if os.path.exists(HISTORY_FILE):
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, list):
-                return data
-    return []
-
-
-def save_history(history: list[str]):
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
-
-
-def pick_next_song_embed() -> discord.Embed:
-    songs = load_songs()
-    history = load_history()
-    available_songs = [s for s in songs if s.get("title") not in history]
-    if not available_songs:
-        history = []
-        available_songs = songs
-    song = random.choice(available_songs)
-    title = str(song.get("title", "")).strip()
-    url = str(song.get("url", "")).strip()
-    if title:
-        history.append(title)
-        save_history(history)
-
-    embed = discord.Embed(
-        title="🎧 오늘의 빅뱅 추천곡",
-        description=f"오늘 추천해 드릴 곡은 **{title}** 입니다!",
-        color=0xFFD700,
-    )
-    if url:
-        embed.add_field(name="YouTube 링크", value=url, inline=False)
-    return embed
-
-
-QUIZ_QUESTIONS = [
-    ("빅뱅의 데뷔 연도는?", "2006년"),
-    ("빅뱅의 공식 팬덤명은?", "VIP"),
-    ("‘거짓말’이 수록된 미니앨범은?", "Always"),
-    ("‘하루하루’가 수록된 미니앨범은?", "Stand Up"),
-    ("‘FANTASTIC BABY’가 수록된 앨범은?", "ALIVE"),
-    ("‘뱅뱅뱅’이 수록된 프로젝트는?", "MADE"),
-    ("‘봄여름가을겨울’의 영어 제목은?", "Still Life"),
-    ("‘눈, 코, 입’을 부른 멤버는?", "태양"),
-    ("지드래곤의 솔로 대표곡 중 하나는?", "POWER"),
-    ("지드래곤의 2024년 이후 화제곡 중 하나는?", "HOME SWEET HOME"),
-    ("‘LAST DANCE’가 수록된 앨범은?", "MADE"),
-    ("‘BLUE’가 수록된 앨범은?", "ALIVE"),
-    ("‘붉은 노을’의 원곡 가수는?", "이문세"),
-    ("‘붉은 노을’을 리메이크한 앨범은?", "Remember"),
-    ("‘루루랄라’/‘판타스틱 베이비’ 발매 연도는?", "2012년"),
-    ("‘LOSER’와 함께 발표된 연작 시리즈명은?", "MADE"),
-    ("‘IF YOU’가 수록된 앨범은?", "MADE"),
-    ("‘에라 모르겠다’가 수록된 앨범은?", "MADE"),
-    ("‘HARU HARU’ 뮤직비디오의 주된 분위기는?", "드라마틱/스토리형"),
-    ("‘TONIGHT’이 수록된 미니앨범은?", "Tonight"),
-    ("‘MONSTER’가 수록된 스페셜 에디션은?", "Still Alive"),
-    ("‘BAD BOY’가 수록된 앨범은?", "ALIVE"),
-    ("‘사랑먼지’가 수록된 앨범은?", "ALIVE"),
-    ("‘WE LIKE 2 PARTY’가 수록된 앨범은?", "MADE"),
-    ("‘SOBER’가 수록된 앨범은?", "MADE"),
-    ("‘맨정신’이 수록된 앨범은?", "MADE"),
-    ("‘꽃 길’이 발표된 해는?", "2018년"),
-    ("‘TOO BAD’를 발표한 멤버는?", "지드래곤"),
-    ("‘VIP’가 의미하는 대표적 키워드는?", "Very Important Person"),
-    ("빅뱅의 2022년 컴백곡은?", "봄여름가을겨울 (Still Life)"),
-]
-
-VOTE_MEMBERS = ["지드래곤", "태양", "대성"]
-
-# =========================================================
-# 5. 디스코드 봇 초기화 및 잠금 가드
-# =========================================================
-intents = discord.Intents.default()
-intents.members = True
-intents.message_content = True
-
-bot = commands.Bot(command_prefix="!", intents=intents)
-
-
-def is_staff(member: discord.Member) -> bool:
-    perms = member.guild_permissions
-    return (
-        perms.manage_guild
-        or perms.moderate_members
-        or perms.administrator
-        or member.id == OWNER_USER_ID
+        (plain or "").strip().encode("utf-8"),
+        UNLOCK_PASSWORD.encode("utf-8"),
     )
 
 
 async def guard_interaction(interaction: discord.Interaction) -> bool:
     if interaction.guild is None:
         await interaction.response.send_message(
-            "서버 채널에서만 사용할 수 있어요.", ephemeral=True
+            "서버 채널에서만 사용할 수 있습니다.", ephemeral=True
         )
         return False
-
     if interaction.command and interaction.command.name == "인증":
         return True
-
     if not is_guild_unlocked(interaction.guild.id):
         await interaction.response.send_message(
-            "이 서버는 아직 잠금 상태예요. 관리자가 `/인증 <비밀번호>`로 먼저 잠금을 해제해 주세요.",
+            "이 서버는 아직 잠금 상태입니다. 관리자가 `/인증 <비밀번호>`로 최초 1회 해제해 주세요.",
             ephemeral=True,
         )
         return False
@@ -360,420 +152,681 @@ async def guard_interaction(interaction: discord.Interaction) -> bool:
 bot.tree.interaction_check = guard_interaction
 
 
-@bot.event
-async def on_guild_join(guild: discord.Guild):
-    if (
-        ALLOWED_GUILD_IDS
-        and guild.id not in ALLOWED_GUILD_IDS
-        and not is_guild_unlocked(guild.id)
-    ):
-        try:
-            if (
-                guild.system_channel
-                and guild.system_channel.permissions_for(guild.me).send_messages
-            ):
-                await guild.system_channel.send(
-                    "허가되지 않은 서버입니다. `/인증` 잠금이 해제되지 않아 봇이 퇴장합니다."
-                )
-        except Exception:
-            pass
-        await guild.leave()
-        return
+def load_songs():
+    with open(SONGS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
 
-    target = guild.system_channel
-    if target and target.permissions_for(guild.me).send_messages:
-        embed = discord.Embed(
-            title="🔒 뱅봇 잠금 안내",
-            description="사용 전 관리자가 `/인증 <비밀번호>`를 입력해 서버 잠금을 해제해 주세요.",
-            color=discord.Color.gold(),
-        )
-        await target.send(embed=embed)
+
+def load_history():
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return []
+
+
+def save_history(history):
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=4)
+
+
+def format_duration(seconds: int) -> str:
+    hours, remainder = divmod(max(0, seconds), 3600)
+    minutes, _ = divmod(remainder, 60)
+    if hours > 0:
+        return f"{hours}시간 {minutes}분"
+    return f"{minutes}분"
 
 
 @bot.event
 async def on_ready():
-    print(f"[READY] Logged in as {bot.user} (ID: {bot.user.id})", flush=True)
+    print(f"로그인 완료: {bot.user.name}", flush=True)
     try:
-        init_db()
         if SYNC_COMMANDS_ON_READY:
             synced = await bot.tree.sync()
-            print(f"[SYNC] Global commands synced: {len(synced)}", flush=True)
-        if not scheduled_song_recommend.is_running():
-            scheduled_song_recommend.start()
+            print(f"슬래시 명령어 {len(synced)}개 동기화 완료", flush=True)
     except Exception as e:
-        print(f"[ON_READY ERROR] {type(e).__name__}: {e}", flush=True)
+        print(f"동기화 에러: {e}", flush=True)
 
+    if not daily_bigbang_song.is_running():
+        daily_bigbang_song.start()
+
+
+# ----------------- 🔐 최초 1회 서버 인증 -----------------
+
+@bot.tree.command(name="인증", description="서버 설치 후 최초 1회 비밀번호로 봇 잠금을 해제합니다.")
+async def slash_auth(interaction: discord.Interaction, password: str):
+    assert interaction.guild is not None
+    member = interaction.user
+    if not isinstance(member, discord.Member) or not member.guild_permissions.administrator:
+        await interaction.response.send_message(
+            "❌ 관리자 권한이 있어야 인증할 수 있습니다.", ephemeral=True
+        )
+        return
+    if is_guild_unlocked(interaction.guild.id):
+        await interaction.response.send_message(
+            "✅ 이미 인증이 완료된 서버입니다.", ephemeral=True
+        )
+        return
+    if not verify_password(password):
+        await interaction.response.send_message(
+            "❌ 비밀번호가 올바르지 않습니다.", ephemeral=True
+        )
+        return
+    unlock_guild(interaction.guild.id, member.id)
+    await interaction.response.send_message(
+        "✅ 인증 완료! 이제 다시 비밀번호를 입력할 필요 없이 사용할 수 있습니다.",
+        ephemeral=True,
+    )
+
+
+# ----------------- 🎉 새 멤버 자동 환영 이벤트 -----------------
 
 @bot.event
 async def on_member_join(member: discord.Member):
     if not is_guild_unlocked(member.guild.id):
         return
-    channel = member.guild.get_channel(WELCOME_CHANNEL_ID)
-    if not channel:
-        return
-    created = member.created_at.astimezone(KST).strftime("%Y-%m-%d %H:%M")
-    joined = (member.joined_at or datetime.datetime.now(KST)).astimezone(KST).strftime(
-        "%Y-%m-%d %H:%M"
-    )
-    embed = discord.Embed(
-        title="🎉 VIP UNIVERSE 입장 환영!",
-        description=f"{member.mention}님, 환영합니다!",
-        color=discord.Color.blurple(),
-    )
-    embed.add_field(name="계정 생성일", value=created, inline=True)
-    embed.add_field(name="서버 가입일", value=joined, inline=True)
-    await channel.send(embed=embed)
-
-
-# =========================================================
-# 6. 자동 추천곡 스케줄러 (매일 08:00, 15:00 KST)
-# =========================================================
-@tasks.loop(
-    time=[datetime.time(8, 0, tzinfo=KST), datetime.time(15, 0, tzinfo=KST)]
-)
-async def scheduled_song_recommend():
-    for guild in bot.guilds:
-        if not is_guild_unlocked(guild.id):
-            continue
-        channel = guild.get_channel(RECOMMEND_CHANNEL_ID)
-        if channel:
-            await channel.send(embed=pick_next_song_embed())
-
-
-# =========================================================
-# 7. 인증 / 팬덤 / 근태 / 관리 슬래시 명령어
-# =========================================================
-@bot.tree.command(name="인증", description="비밀번호로 서버의 뱅봇 잠금을 해제합니다.")
-@app_commands.describe(비밀번호="관리자 인증 비밀번호")
-async def auth_cmd(interaction: discord.Interaction, 비밀번호: str):
-    assert interaction.guild is not None
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "서버 관리자 권한이 있어야 인증할 수 있어요.", ephemeral=True
+    channel = bot.get_channel(WELCOME_CHANNEL_ID)
+    if channel is not None:
+        created_at_str = member.created_at.strftime("%Y-%m-%d")
+        joined_at_str = (
+            member.joined_at.strftime("%Y-%m-%d %H:%M") if member.joined_at else "알 수 없음"
         )
-        return
 
-    if is_guild_unlocked(interaction.guild.id):
-        await interaction.response.send_message(
-            "이미 인증이 완료된 서버예요.", ephemeral=True
+        embed = discord.Embed(
+            title="👑 WELCOME TO VIP UNIVERSE!",
+            description=(
+                f"{member.mention}님, **{member.guild.name}**에 오신 것을 진심으로 환영합니다! 💛\n\n"
+                f"당신은 우리 서버의 **{member.guild.member_count}번째** VIP 멤버입니다!\n"
+                f"공지사항과 규칙을 꼭 확인해 주시고, 다 함께 즐겁게 소통해요! 🎶"
+            ),
+            color=0xFFD700,
         )
-        return
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.add_field(name="📅 디스코드 계정 생성일", value=created_at_str, inline=True)
+        embed.add_field(name="✨ 서버 가입일시", value=joined_at_str, inline=True)
+        embed.set_footer(text="VIP UNIVERSE 서버 입장 관리 시스템")
 
-    lock_rem = remaining_lockout_seconds(interaction.guild.id)
-    if lock_rem > 0:
+        await channel.send(
+            content=f"🎉 새로운 vip의 등장입니다! 모두들 반겨줍시다! {member.mention}",
+            embed=embed,
+        )
+
+
+# ----------------- 💼 1. 영구 DB 연동 출퇴근 & 자리비움 로그 -----------------
+
+@bot.tree.command(name="출근", description="운영진 출근 기록을 남깁니다. (관리자 전용)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def slash_clock_in(interaction: discord.Interaction):
+    user_id = interaction.user.id
+    now = datetime.datetime.now(KST)
+
+    db_cursor.execute("SELECT start_time FROM work_records WHERE user_id = ?", (user_id,))
+    row = db_cursor.fetchone()
+
+    if row:
         await interaction.response.send_message(
-            f"인증 실패 횟수 초과로 잠겼어요. {lock_rem}초 후에 다시 시도해 주세요.",
+            f"⚠️ **{interaction.user.display_name}**님은 이미 출근 처리가 되어 있습니다! 먼저 `/퇴근`을 해주세요.",
             ephemeral=True,
         )
         return
 
-    if not verify_password(비밀번호):
-        fails = record_failed_attempt(interaction.guild.id)
-        left = max(0, MAX_FAILED_ATTEMPTS - fails)
-        await interaction.response.send_message(
-            f"비밀번호가 올바르지 않아요. (남은 시도: {left}회)",
-            ephemeral=True,
-        )
-        return
-
-    unlock_guild(interaction.guild.id, member.id)
-    failed_attempts.pop(interaction.guild.id, None)
-    await interaction.response.send_message(
-        "인증 완료! 이제 뱅봇 기능을 사용할 수 있어요.", ephemeral=True
+    time_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    db_cursor.execute(
+        "INSERT INTO work_records (user_id, start_time, away_start, total_away_seconds) VALUES (?, ?, NULL, 0)",
+        (user_id, time_str),
     )
+    db_conn.commit()
 
-
-@bot.tree.command(name="오늘의추천", description="오늘의 빅뱅 추천곡을 수동으로 뽑습니다!")
-async def slash_recommend_song(interaction: discord.Interaction):
-    await interaction.response.send_message(embed=pick_next_song_embed())
-
-
-@bot.tree.command(name="퀴즈", description="빅뱅 팬덤 퀴즈(30문제) 중 1개를 출제합니다.")
-async def quiz_cmd(interaction: discord.Interaction):
-    idx = random.randrange(len(QUIZ_QUESTIONS))
-    q, a = QUIZ_QUESTIONS[idx]
     embed = discord.Embed(
-        title=f"❓ 빅뱅 퀴즈 #{idx + 1}/30", description=q, color=discord.Color.gold()
+        title="🟢 운영진 출근 로그",
+        description=f"**{interaction.user.mention}**님이 업무를 시작했습니다.",
+        color=0x2ECC71,
     )
-    embed.set_footer(text=f"정답은 ||{a}||")
+    embed.add_field(name="출근 시각", value=f"`{time_str}`", inline=False)
+    embed.set_thumbnail(url=interaction.user.display_avatar.url)
+    embed.set_footer(text="VIP 서버 운영팀 영구 근태 기록")
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="투표", description="최애 멤버 투표에 참여합니다.")
-@app_commands.describe(멤버="지드래곤 / 태양 / 대성")
-async def vote_cmd(interaction: discord.Interaction, 멤버: str):
-    if 멤버 not in VOTE_MEMBERS:
-        await interaction.response.send_message(
-            "지드래곤, 태양, 대성 중 하나를 선택해 주세요.", ephemeral=True
-        )
-        return
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO votes (user_id, member_name) VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET member_name = excluded.member_name
-            """,
-            (interaction.user.id, 멤버),
-        )
-        conn.commit()
-    await interaction.response.send_message(
-        f"✅ **{멤버}**에 투표가 반영되었어요.", ephemeral=True
-    )
-
-
-@bot.tree.command(name="근태", description="운영진 근태 상태를 변경합니다.")
-@app_commands.describe(상태="출근 / 퇴근 / 자리비움 / 복귀")
-async def work_cmd(interaction: discord.Interaction, 상태: str):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
-        )
-        return
-    if 상태 not in {"출근", "퇴근", "자리비움", "복귀"}:
-        await interaction.response.send_message(
-            "출근, 퇴근, 자리비움, 복귀 중 하나를 입력해 주세요.", ephemeral=True
-        )
-        return
+@bot.tree.command(name="자리비움", description="근무 중 잠시 자리를 비울 때 기록합니다. (관리자 전용)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def slash_away(interaction: discord.Interaction, reason: str = "개인 용무"):
+    user_id = interaction.user.id
     now_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            INSERT INTO work_records (user_id, username, status, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                username = excluded.username,
-                status = excluded.status,
-                updated_at = excluded.updated_at
-            """,
-            (member.id, member.display_name, 상태, now_str),
+
+    db_cursor.execute(
+        "SELECT start_time, away_start FROM work_records WHERE user_id = ?", (user_id,)
+    )
+    row = db_cursor.fetchone()
+
+    if not row:
+        await interaction.response.send_message(
+            "❌ 먼저 `/출근`을 한 상태에서만 자리비움을 사용할 수 있습니다.", ephemeral=True
         )
-        conn.commit()
+        return
+
+    if row[1] is not None:
+        await interaction.response.send_message(
+            "⚠️ 이미 자리비움 상태입니다! 돌아오셨다면 `/복귀`를 눌러주세요.", ephemeral=True
+        )
+        return
+
+    db_cursor.execute(
+        "UPDATE work_records SET away_start = ? WHERE user_id = ?", (now_str, user_id)
+    )
+    db_conn.commit()
+
+    embed = discord.Embed(
+        title="🟡 운영진 자리비움 로그",
+        description=f"**{interaction.user.mention}**님이 잠시 자리를 비웠습니다.",
+        color=0xF1C40F,
+    )
+    embed.add_field(name="자리비움 시각", value=f"`{now_str}`", inline=True)
+    embed.add_field(name="사유", value=reason, inline=True)
+    embed.set_footer(text="복귀 시 /복귀 명령어를 입력해 주세요.")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="복귀", description="자리비움 상태를 해제하고 업무에 복귀합니다. (관리자 전용)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def slash_back(interaction: discord.Interaction):
+    user_id = interaction.user.id
+    now = datetime.datetime.now(KST)
+
+    db_cursor.execute(
+        "SELECT start_time, away_start, total_away_seconds FROM work_records WHERE user_id = ?",
+        (user_id,),
+    )
+    row = db_cursor.fetchone()
+
+    if not row or row[1] is None:
+        await interaction.response.send_message("❌ 현재 자리비움 상태가 아닙니다.", ephemeral=True)
+        return
+
+    away_start_dt = datetime.datetime.strptime(row[1], "%Y-%m-%d %H:%M:%S").replace(
+        tzinfo=KST
+    )
+    away_duration = int((now - away_start_dt).total_seconds())
+    new_total_away = (row[2] or 0) + away_duration
+
+    db_cursor.execute(
+        "UPDATE work_records SET away_start = NULL, total_away_seconds = ? WHERE user_id = ?",
+        (new_total_away, user_id),
+    )
+    db_conn.commit()
+
+    embed = discord.Embed(
+        title="🔵 운영진 업무 복귀 로그",
+        description=f"**{interaction.user.mention}**님이 자리에서 복귀했습니다!",
+        color=0x3498DB,
+    )
+    embed.add_field(name="복귀 시각", value=f"`{now.strftime('%H:%M:%S')}`", inline=True)
+    embed.add_field(
+        name="이번 자리비움 시간", value=f"**{format_duration(away_duration)}**", inline=True
+    )
+    embed.set_footer(text="VIP 서버 운영팀 근태 기록")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="퇴근", description="운영진 퇴근 기록과 실제 근무 시간을 남깁니다. (관리자 전용)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def slash_clock_out(interaction: discord.Interaction):
+    user_id = interaction.user.id
+    now = datetime.datetime.now(KST)
+
+    db_cursor.execute(
+        "SELECT start_time, away_start, total_away_seconds FROM work_records WHERE user_id = ?",
+        (user_id,),
+    )
+    row = db_cursor.fetchone()
+
+    if not row:
+        await interaction.response.send_message(
+            f"❌ **{interaction.user.display_name}**님의 출근 기록이 없습니다! 먼저 `/출근`을 눌러주세요.",
+            ephemeral=True,
+        )
+        return
+
+    start_dt = datetime.datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+    total_away = row[2] or 0
+
+    if row[1] is not None:
+        away_start_dt = datetime.datetime.strptime(row[1], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=KST
+        )
+        total_away += int((now - away_start_dt).total_seconds())
+
+    total_elapsed = int((now - start_dt).total_seconds())
+    actual_work = max(0, total_elapsed - total_away)
+
+    db_cursor.execute("DELETE FROM work_records WHERE user_id = ?", (user_id,))
+    db_conn.commit()
+
+    embed = discord.Embed(
+        title="🔴 운영진 퇴근 로그",
+        description=f"**{interaction.user.mention}**님이 업무를 종료했습니다. 수고하셨습니다!",
+        color=0xE74C3C,
+    )
+    embed.add_field(name="출근 시각", value=f"`{start_dt.strftime('%H:%M:%S')}`", inline=True)
+    embed.add_field(name="퇴근 시각", value=f"`{now.strftime('%H:%M:%S')}`", inline=True)
+    embed.add_field(name="자리비움 합계", value=f"`{format_duration(total_away)}`", inline=True)
+    embed.add_field(
+        name="실제 순수 근무 시간", value=f"**{format_duration(actual_work)}**", inline=False
+    )
+    embed.set_thumbnail(url=interaction.user.display_avatar.url)
+    embed.set_footer(text="VIP 서버 운영팀 근태 기록")
+    await interaction.response.send_message(embed=embed)
+
+
+# ----------------- 🛡️ 2. 서버 관리 & 영구 경고/실제 제재 시스템 -----------------
+
+@bot.tree.command(name="공지", description="지정한 채널에 깔끔한 공식 공지사항을 올립니다. (관리자 전용)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def slash_announce(
+    interaction: discord.Interaction, channel: discord.TextChannel, title: str, content: str
+):
+    embed = discord.Embed(title=f"📢 {title}", description=content, color=0xFFD700)
+    embed.set_footer(
+        text=f"작성자: {interaction.user.display_name}",
+        icon_url=interaction.user.display_avatar.url,
+    )
+    await channel.send(embed=embed)
     await interaction.response.send_message(
-        f"📋 {member.mention} 님 상태가 **{상태}**로 기록되었어요."
+        f"✅ {channel.mention} 채널에 공지사항을 등록했습니다!", ephemeral=True
     )
 
 
-@bot.tree.command(name="근무자목록", description="현재 등록된 운영진 근태 목록을 봅니다.")
-async def work_list_cmd(interaction: discord.Interaction):
-    with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT username, status, updated_at FROM work_records ORDER BY updated_at DESC"
-        ).fetchall()
-    if not rows:
-        await interaction.response.send_message(
-            "등록된 근태 기록이 없어요.", ephemeral=True
+@bot.tree.command(name="경고", description="유저에게 영구 누적되는 경고를 부여합니다. (관리자 전용)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def slash_warn(interaction: discord.Interaction, member: discord.Member, reason: str):
+    user_id = member.id
+
+    db_cursor.execute("SELECT warning_count FROM warnings WHERE user_id = ?", (user_id,))
+    row = db_cursor.fetchone()
+    current_count = row[0] if row else 0
+    new_count = current_count + 1
+
+    if row:
+        db_cursor.execute(
+            "UPDATE warnings SET warning_count = ? WHERE user_id = ?", (new_count, user_id)
         )
-        return
-    lines = [f"• **{name}** — {status} ({updated})" for name, status, updated in rows]
-    await interaction.response.send_message("\n".join(lines))
-
-
-@bot.tree.command(name="공지", description="지정 채널에 공지 임베드를 보냅니다.")
-async def notice_cmd(
-    interaction: discord.Interaction, 채널: discord.TextChannel, 내용: str
-):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
+    else:
+        db_cursor.execute(
+            "INSERT INTO warnings (user_id, warning_count) VALUES (?, ?)", (user_id, new_count)
         )
-        return
-    embed = discord.Embed(title="📢 서버 공지", description=내용, color=discord.Color.blue())
-    await 채널.send(embed=embed)
-    await interaction.response.send_message("공지를 전송했어요.", ephemeral=True)
+    db_conn.commit()
 
-
-@bot.tree.command(name="경고", description="유저에게 경고를 부여합니다.")
-async def warn_cmd(
-    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "사유 미기재"
-):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
-        )
-        return
-    count = get_warning_count(대상.id) + 1
-    set_warning_count(대상.id, count)
-    add_warning_log(interaction.guild.id, 대상.id, member.id, "경고부여", 사유)
-    await interaction.response.send_message(
-        f"⚠️ {대상.mention} 님 경고 누적: **{count}회** (사유: {사유})"
+    embed = discord.Embed(
+        title="⚠️ VIP 서버 경고 안내",
+        description=f"{member.mention}님에게 경고가 부여되었습니다.",
+        color=0xFFA500,
     )
+    embed.add_field(name="사유", value=reason, inline=True)
+    embed.add_field(name="누적 경고", value=f"**{new_count}회** / 3회", inline=True)
 
-
-@bot.tree.command(name="경고내역", description="특정 유저의 상세 경고 이력을 조회합니다.")
-async def warn_history_cmd(interaction: discord.Interaction, 대상: discord.Member):
-    with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            """
-            SELECT action, reason, moderator_id, created_at
-            FROM warning_logs
-            WHERE guild_id = ? AND user_id = ?
-            ORDER BY id DESC LIMIT 15
-            """,
-            (interaction.guild.id, 대상.id),
-        ).fetchall()
-    if not rows:
-        await interaction.response.send_message(
-            f"{대상.mention} 님의 경고 이력이 없어요.", ephemeral=True
+    if new_count >= 3:
+        embed.add_field(
+            name="🚨 3회 누적 안내",
+            value="경고가 3회 이상 누적되었습니다! `/타임아웃` 또는 `/제재` 조치를 고려해 주세요.",
+            inline=False,
         )
-        return
-    lines = [
-        f"• [{created}] **{action}** — {reason} (담당: <@{mod_id}>)"
-        for action, reason, mod_id, created in rows
-    ]
-    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    embed.set_footer(text=f"담당 운영진: {interaction.user.display_name}")
+    await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="경고목록", description="경고가 누적된 유저 목록을 봅니다.")
-async def warn_list_cmd(interaction: discord.Interaction):
-    with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT user_id, count FROM warnings WHERE count > 0 ORDER BY count DESC"
-        ).fetchall()
-    if not rows:
-        await interaction.response.send_message(
-            "누적 경고가 있는 유저가 없어요.", ephemeral=True
-        )
-        return
-    lines = [f"• <@{uid}>: **{cnt}회**" for uid, cnt in rows]
-    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+@bot.tree.command(name="경고확인", description="유저의 누적 경고 횟수를 조회합니다. (관리자 전용)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def slash_check_warn(interaction: discord.Interaction, member: discord.Member):
+    db_cursor.execute("SELECT warning_count FROM warnings WHERE user_id = ?", (member.id,))
+    row = db_cursor.fetchone()
+    count = row[0] if row else 0
 
-
-@bot.tree.command(name="경고차감", description="유저의 경고를 1회 차감합니다.")
-async def warn_minus_cmd(
-    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "경고 차감"
-):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
-        )
-        return
-    count = max(0, get_warning_count(대상.id) - 1)
-    set_warning_count(대상.id, count)
-    add_warning_log(interaction.guild.id, 대상.id, member.id, "경고차감", 사유)
     await interaction.response.send_message(
-        f"✅ {대상.mention} 님 경고 차감 후 누적: **{count}회**"
-    )
-
-
-@bot.tree.command(name="경고초기화", description="유저의 경고를 0으로 초기화합니다.")
-async def warn_reset_cmd(
-    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "경고 초기화"
-):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
-        )
-        return
-    set_warning_count(대상.id, 0)
-    add_warning_log(interaction.guild.id, 대상.id, member.id, "경고초기화", 사유)
-    await interaction.response.send_message(
-        f"♻️ {대상.mention} 님 경고가 초기화되었어요."
-    )
-
-
-@bot.tree.command(name="타임아웃", description="유저를 일정 시간(분) 타임아웃합니다.")
-async def timeout_cmd(
-    interaction: discord.Interaction, 대상: discord.Member, 분: int, 사유: str = "운영진 조치"
-):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
-        )
-        return
-    until = discord.utils.utcnow() + datetime.timedelta(minutes=max(1, 분))
-    await 대상.timeout(until, reason=사유)
-    add_warning_log(
-        interaction.guild.id, 대상.id, member.id, f"타임아웃({분}분)", 사유
-    )
-    await interaction.response.send_message(f"⏳ {대상.mention} 님 {분}분 타임아웃 완료.")
-
-
-@bot.tree.command(name="제재", description="유저를 서버에서 추방(킥)합니다.")
-async def sanction_cmd(
-    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "규칙 위반"
-):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
-        )
-        return
-    if (
-        대상.id == interaction.guild.owner_id
-        or 대상.guild_permissions.administrator
-    ):
-        await interaction.response.send_message(
-            "관리자 또는 서버 주인은 제재할 수 없어요.", ephemeral=True
-        )
-        return
-    await 대상.kick(reason=사유)
-    add_warning_log(interaction.guild.id, 대상.id, member.id, "제재(추방)", 사유)
-    await interaction.response.send_message(f"🔨 {대상.mention} 님 제재 완료.")
-
-
-@bot.tree.command(name="제재차감", description="제재 이력을 기록으로 차감합니다.")
-async def sanction_minus_cmd(
-    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "제재 차감"
-):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
-        )
-        return
-    add_warning_log(interaction.guild.id, 대상.id, member.id, "제재차감", 사유)
-    await interaction.response.send_message(
-        f"📝 {대상.mention} 님 제재 차감 이력을 남겼어요.", ephemeral=True
+        f"👤 **{member.display_name}**님의 누적 경고 횟수는 총 **{count}회** 입니다.",
+        ephemeral=True,
     )
 
 
 @bot.tree.command(
-    name="제재초기화", description="해당 유저의 경고/제재 이력을 초기화합니다."
+    name="타임아웃", description="유저를 지정한 시간(분) 동안 실제 채팅 금지 처리합니다. (관리자 전용)"
 )
-async def sanction_reset_cmd(interaction: discord.Interaction, 대상: discord.Member):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
+@app_commands.checks.has_permissions(moderate_members=True)
+async def slash_timeout(
+    interaction: discord.Interaction, member: discord.Member, minutes: int, reason: str
+):
+    if minutes < 1 or minutes > 10080:
         await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
+            "❌ 1분에서 최대 10080분(7일) 사이로 입력해 주세요.", ephemeral=True
         )
         return
-    set_warning_count(대상.id, 0)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "DELETE FROM warning_logs WHERE guild_id = ? AND user_id = ?",
-            (interaction.guild.id, 대상.id),
+
+    duration = datetime.timedelta(minutes=minutes)
+    await member.timeout(duration, reason=reason)
+
+    embed = discord.Embed(
+        title="🔇 타임아웃(채팅 금지) 조치 완료",
+        description=f"{member.mention}님이 실제로 **{minutes}분** 동안 타임아웃 처리되었습니다.",
+        color=0xE74C3C,
+    )
+    embed.add_field(name="사유", value=reason, inline=False)
+    embed.set_footer(text=f"처리 관리자: {interaction.user.display_name}")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(
+    name="제재", description="유저를 서버에서 실제로 강퇴(Kick)하거나 차단(Ban)합니다. (관리자 전용)"
+)
+@app_commands.checks.has_permissions(ban_members=True)
+async def slash_sanction(
+    interaction: discord.Interaction, member: discord.Member, action: str, reason: str
+):
+    action_lower = action.lower()
+    if action_lower not in ["강퇴", "추방", "차단", "ban", "kick"]:
+        await interaction.response.send_message(
+            "❌ 올바른 제재 방식을 입력해 주세요 (예: `강퇴` 또는 `차단`)", ephemeral=True
         )
-        conn.commit()
-    await interaction.response.send_message(
-        f"🧹 {대상.mention} 님 경고 및 제재 이력을 초기화했어요.", ephemeral=True
+        return
+
+    embed = discord.Embed(title="🚨 VIP 서버 실제 제재 조치", color=0xFF0000)
+    embed.add_field(name="대상 유저", value=member.mention, inline=True)
+    embed.add_field(name="조치 내용", value=action, inline=True)
+    embed.add_field(name="사유", value=reason, inline=False)
+    embed.set_footer(text=f"처리 관리자: {interaction.user.name}")
+
+    if action_lower in ["강퇴", "추방", "kick"]:
+        await member.kick(reason=reason)
+        embed.description = f"{member.mention}님이 서버에서 정상적으로 **추방(강퇴)** 되었습니다."
+    else:
+        await member.ban(reason=reason)
+        embed.description = f"{member.mention}님이 서버에서 실제로 **차단(Ban)** 되었습니다."
+
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(
+    name="청소", description="채팅창의 메시지를 지정한 개수만큼 한 번에 삭제합니다. (관리자 전용)"
+)
+@app_commands.checks.has_permissions(manage_messages=True)
+async def slash_clear(interaction: discord.Interaction, amount: int):
+    if amount < 1 or amount > 100:
+        await interaction.response.send_message(
+            "❌ 1개에서 100개 사이의 숫자만 입력할 수 있습니다.", ephemeral=True
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+    deleted = await interaction.channel.purge(limit=amount)
+    await interaction.followup.send(
+        f"🧹 최근 메시지 **{len(deleted)}개**를 깔끔하게 삭제했습니다.", ephemeral=True
     )
 
 
-@bot.tree.command(name="청소", description="현재 채널의 최근 메시지를 삭제합니다.")
-async def clear_cmd(interaction: discord.Interaction, 개수: int):
-    member = interaction.user
-    if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message(
-            "운영진만 사용할 수 있어요.", ephemeral=True
-        )
-        return
-    assert isinstance(interaction.channel, discord.TextChannel)
-    deleted = await interaction.channel.purge(limit=max(1, min(개수, 100)))
-    await interaction.response.send_message(
-        f"🗑️ 메시지 {len(deleted)}개를 삭제했어요.", ephemeral=True
+# ----------------- 🔍 3. 서버/유저 편의 기능 -----------------
+
+@bot.tree.command(
+    name="유저정보", description="멤버의 가입일, 계정 생성일, 누적 경고를 확인합니다."
+)
+async def slash_userinfo(interaction: discord.Interaction, member: discord.Member = None):
+    target = member or interaction.user
+    roles = [role.mention for role in target.roles if role.name != "@everyone"]
+    roles_str = ", ".join(roles) if roles else "없음"
+
+    db_cursor.execute("SELECT warning_count FROM warnings WHERE user_id = ?", (target.id,))
+    row = db_cursor.fetchone()
+    warn_count = row[0] if row else 0
+
+    embed = discord.Embed(title=f"👤 {target.display_name}님의 정보", color=0x3498DB)
+    embed.set_thumbnail(url=target.display_avatar.url)
+    embed.add_field(
+        name="디스코드 계정 생성일", value=target.created_at.strftime("%Y-%m-%d"), inline=True
     )
+    embed.add_field(
+        name="서버 가입일",
+        value=target.joined_at.strftime("%Y-%m-%d") if target.joined_at else "알 수 없음",
+        inline=True,
+    )
+    embed.add_field(name="누적 경고", value=f"{warn_count}회", inline=True)
+    embed.add_field(name=f"보유 역할 ({len(roles)}개)", value=roles_str, inline=False)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="서버정보", description="현재 서버의 인원수와 주요 현황을 확인합니다.")
+async def slash_serverinfo(interaction: discord.Interaction):
+    guild = interaction.guild
+    embed = discord.Embed(title=f"👑 {guild.name} 서버 현황", color=0xFFD700)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    embed.add_field(
+        name="서버 주인", value=guild.owner.mention if guild.owner else "알 수 없음", inline=True
+    )
+    embed.add_field(name="전체 멤버 수", value=f"**{guild.member_count}명**", inline=True)
+    embed.add_field(
+        name="서버 개설일", value=guild.created_at.strftime("%Y-%m-%d"), inline=True
+    )
+    embed.add_field(
+        name="부스트 레벨",
+        value=f"레벨 {guild.premium_tier} ({guild.premium_subscription_count}부스트)",
+        inline=False,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="투표만들기", description="찬성/반대 투표를 빠르게 생성합니다.")
+async def slash_poll(interaction: discord.Interaction, topic: str):
+    embed = discord.Embed(
+        title="📊 서버 투표 안내",
+        description=f"**주제:** {topic}\n\n⭕ 찬성  |  ❌ 반대",
+        color=0x3498DB,
+    )
+    embed.set_footer(text=f"개설자: {interaction.user.display_name}")
+    await interaction.response.send_message(embed=embed)
+    msg = await interaction.original_response()
+    await msg.add_reaction("⭕")
+    await msg.add_reaction("❌")
+
+
+@bot.tree.command(name="말하기", description="입력한 내용을 깔끔한 임베드 박스로 대신 전송합니다.")
+async def slash_say(interaction: discord.Interaction, message: str):
+    embed = discord.Embed(description=message, color=0x00FF00)
+    embed.set_author(
+        name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+# ----------------- 🎵 4. 빅뱅 팬덤 & 미니게임 기능 -----------------
+
+@bot.tree.command(name="오늘의추천", description="오늘의 빅뱅 추천곡을 수동으로 뽑습니다!")
+async def slash_recommend_song(interaction: discord.Interaction):
+    songs = load_songs()
+    history = load_history()
+    available_songs = [s for s in songs if s["title"] not in history]
+
+    if not available_songs:
+        history = []
+        available_songs = songs
+
+    song = random.choice(available_songs)
+    history.append(song["title"])
+    save_history(history)
+
+    embed = discord.Embed(
+        title="🎧 오늘의 빅뱅 추천곡 (수동)",
+        description=f"오늘 추천해 드릴 곡은 **{song['title']}** 입니다!",
+        color=0xFFD700,
+    )
+    embed.add_field(name="YouTube 링크", value=song["url"], inline=False)
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="명언", description="빅뱅 & 지드래곤의 레전드 명언과 명대사를 소환합니다.")
+async def slash_quotes(interaction: discord.Interaction):
+    quotes = [
+        "기적을 믿지 마세요, 노력을 믿으세요.",
+        "정신 차려, 이 각박한 세상 속에서.",
+        "실패는 성공의 어머니가 아니라, 성공의 하녀일 뿐이다.",
+        "내가 만든 길을 걸어갈 뿐이야.",
+        "남들의 시선에 갇히지 말고 너만의 색깔로 그려.",
+        "처음부터 잘하는 사람은 없어요. 그냥 미친 듯이 하는 거죠.",
+    ]
+    embed = discord.Embed(
+        title="👑 VIP Lounge 명언 릴레이",
+        description=f'✨ *"{random.choice(quotes)}"*',
+        color=0x111111,
+    )
+    embed.set_footer(text="BIGBANG IS V.I.P")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="빅뱅퀴즈", description="랜덤 빅뱅 팬덤 퀴즈를 출제합니다! (총 30문제)")
+async def slash_quiz(interaction: discord.Interaction):
+    quizzes = [
+        {"q": "빅뱅의 공식 데뷔일은 언제일까요?", "a": "2006년 8월 19일"},
+        {"q": "빅뱅의 공식 팬클럽 이름은 무엇일까요?", "a": "V.I.P (VIP)"},
+        {"q": "빅뱅의 공식 응원봉 이름은 무엇일까요?", "a": "뱅봉 (왕관봉)"},
+        {"q": "지드래곤이 직접 디자인에 참여한 빅뱅 응원봉의 상징 모양은?", "a": "왕관"},
+        {"q": "빅뱅의 리더를 맡고 있는 멤버는 누구일까요?", "a": "지드래곤 (G-DRAGON)"},
+        {"q": "멤버 지드래곤(G-DRAGON)의 본명은 무엇일까요?", "a": "권지용"},
+        {"q": "멤버 태양(TAEYANG)의 본명은 무엇일까요?", "a": "동영배"},
+        {"q": "멤버 대성(DAESUNG)의 본명은 무엇일까요?", "a": "강대성"},
+        {"q": "빅뱅 멤버들 중 막내라인에 속하며 보컬과 예능감을 담당하는 멤버는?", "a": "대성"},
+        {"q": "빅뱅이 처음 결성될 때 방영되었던 다큐멘터리 프로그램의 제목은?", "a": "리얼다큐 빅뱅"},
+        {"q": "2007년 발매되어 전국민적인 신드롬을 일으킨 빅뱅의 대표 메가히트곡은?", "a": "거짓말"},
+        {"q": "2008년 발매된 '하루하루'의 뮤직비디오에서 시한부 연기를 펼친 여주인공 배우는?", "a": "박민영"},
+        {"q": "빅뱅의 첫 번째 정규 앨범(1집) 타이틀 곡은 무엇일까요?", "a": "BIGBANG (La La La)"},
+        {"q": "2012년 발매되어 '붐샤칼라카' 열풍을 일으킨 곡이 수록된 미니앨범 이름은?", "a": "ALIVE"},
+        {"q": "2015년 매달 신곡을 발표하며 가요계를 휩쓴 빅뱅의 싱글 프로젝트 시리즈 이름은?", "a": "MADE"},
+        {"q": "2015년 멜론 연간 차트 1위를 차지한 빅뱅의 대표 댄스곡은?", "a": "뱅뱅뱅 (BANG BANG BANG)"},
+        {"q": "2018년 군 입대 전 팬들을 위해 깜짝 발표한 디지털 싱글의 제목은?", "a": "꽃길 (FLOWER ROAD)"},
+        {"q": "2022년 4월 4일 4년 만에 컴백하며 발표한 서정적인 감성의 곡 제목은?", "a": "봄여름가을겨울 (Still Life)"},
+        {"q": "이문세의 명곡을 빅뱅만의 스타일로 리메이크해 큰 사랑을 받은 곡은?", "a": "붉은 노을"},
+        {"q": "빅뱅 정규 3집 《MADE》의 더블 타이틀곡은 '에라 모르겠다'와 무엇일까요?", "a": "LAST DANCE"},
+        {"q": "지드래곤의 첫 번째 솔로 정규 앨범이자 메가히트곡의 제목은?", "a": "Heartbreaker (하트브레이커)"},
+        {"q": "2024년 10월 지드래곤이 7년 4개월 만에 발표한 솔로 디지털 싱글 제목은?", "a": "POWER"},
+        {"q": "지드래곤의 곡으로 태양과 대성이 피처링에 참여해 2024 MAMA 무대를 뒤집어놓은 곡은?", "a": "HOME SWEET HOME"},
+        {"q": "태양의 대표 솔로 발라드곡으로 수많은 가수들이 커버한 명곡은?", "a": "눈, 코, 입"},
+        {"q": "지드래곤과 태양이 결성한 힙합 유닛 'GD X TAEYANG'의 대표곡은?", "a": "GOOD BOY"},
+        {"q": "대성이 2008년 발매하여 전 세대에게 사랑받은 트로트 데뷔곡은?", "a": "날 봐, 귀순"},
+        {"q": "대성이 운영하고 있는 개인 유튜브 채널의 이름은 무엇일까요?", "a": "집대성"},
+        {"q": "지드래곤이 '무한도전' 영동고속도로 가요제에서 박명수와 함께 부른 곡은?", "a": "바람났어"},
+        {"q": "태양이 솔로 미니 2집에서 방탄소년단(BTS) 지민과 협업해 발표한 곡은?", "a": "VIBE"},
+        {"q": "지드래곤이 론칭한 본인의 패션 브랜드 이름은 무엇일까요?", "a": "피스마이너스원 (PEACEMINUSONE)"},
+    ]
+    quiz = random.choice(quizzes)
+    embed = discord.Embed(
+        title="❓ VIP 팬덤 능력고사 퀴즈!",
+        description=(
+            f"**문제:** {quiz['q']}\n\n"
+            f"정답은 아래 스포일러를 클릭해 확인하세요!\n|| 정답: **{quiz['a']}** ||"
+        ),
+        color=0xFFD700,
+    )
+    embed.set_footer(text=f"총 {len(quizzes)}문제 중 랜덤 출제")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="최애투표", description="오늘의 최애 멤버 인기투표를 생성합니다.")
+async def slash_bias_poll(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="💛 오늘 당신의 최애 멤버는?",
+        description=(
+            "아래 이모지를 눌러 투표에 참여해 주세요!\n\n"
+            "🐉 **G-DRAGON**\n🌞 **태양 (TAEYANG)**\n👼 **대성 (DAESUNG)**"
+        ),
+        color=0xFFD700,
+    )
+    await interaction.response.send_message(embed=embed)
+    msg = await interaction.original_response()
+    for emoji in ["🐉", "🌞", "👼"]:
+        await msg.add_reaction(emoji)
+
+
+@bot.tree.command(name="운세", description="오늘의 VIP 덕질 운세를 확인합니다.")
+async def slash_fortune(interaction: discord.Interaction):
+    fortunes = [
+        "🌟 대길: 오늘 최애의 떡밥이나 레전드 직캠을 발견할 확률 200%!",
+        "🎵 길: 우연히 들른 카페나 길거리에서 빅뱅 노래가 흘러나올 운세!",
+        "💛 행운: 굿즈나 포토카드 교환/구매에서 엄청난 행운이 따릅니다.",
+        "🔥 열정: 오늘은 빅뱅 콘서트 라이브 영상 정주행하기 딱 좋은 날!",
+        "🍀 평온: 좋아하는 노래 들으며 기분 좋게 하루를 마무리할 수 있어요.",
+    ]
+    embed = discord.Embed(
+        title=f"🔮 {interaction.user.display_name}님의 오늘의 VIP 운세",
+        description=random.choice(fortunes),
+        color=0x9B59B6,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="주사위", description="1부터 100 사이의 랜덤 주사위를 굴립니다.")
+async def slash_dice(interaction: discord.Interaction):
+    num = random.randint(1, 100)
+    await interaction.response.send_message(
+        f"🎲 **{interaction.user.display_name}**님이 주사위를 굴려 **{num}**이(가) 나왔습니다!"
+    )
+
+
+# 관리자 전용 명령어 권한 에러 통합 처리
+@slash_announce.error
+@slash_warn.error
+@slash_check_warn.error
+@slash_timeout.error
+@slash_sanction.error
+@slash_clear.error
+@slash_clock_in.error
+@slash_clock_out.error
+@slash_away.error
+@slash_back.error
+async def admin_error(interaction: discord.Interaction, error):
+    if isinstance(error, app_commands.MissingPermissions):
+        await interaction.response.send_message(
+            "❌ 이 명령어는 운영진 권한이 있는 관리자만 사용할 수 있습니다.", ephemeral=True
+        )
+
+
+# ----------------- ⏰ 하루 2번(오전 8시, 오후 3시) 자동 추천 태스크 -----------------
+
+@tasks.loop(
+    time=[
+        datetime.time(hour=8, minute=0, tzinfo=KST),
+        datetime.time(hour=15, minute=0, tzinfo=KST),
+    ]
+)
+async def daily_bigbang_song():
+    channel = bot.get_channel(CHANNEL_ID)
+    if channel is not None:
+        songs = load_songs()
+        history = load_history()
+        available_songs = [s for s in songs if s["title"] not in history]
+
+        if not available_songs:
+            history = []
+            available_songs = songs
+            await channel.send(
+                "🔄 모든 빅뱅 노래가 한 바퀴 돌았습니다! 기록을 초기화하고 다시 시작합니다. 🎶"
+            )
+
+        song = random.choice(available_songs)
+        history.append(song["title"])
+        save_history(history)
+
+        embed = discord.Embed(
+            title="🎶 오늘의 빅뱅 추천곡!",
+            description=f"이번 시간에 추천해 드릴 곡은 **{song['title']}** 입니다!",
+            color=0xFFD700,
+        )
+        embed.add_field(name="YouTube 링크", value=song["url"], inline=False)
+        await channel.send(embed=embed)
+
+
+@daily_bigbang_song.before_loop
+async def before_daily_song():
+    await bot.wait_until_ready()
 
 
 if __name__ == "__main__":
-    init_db()
     keep_alive()
-    if not DISCORD_TOKEN:
-        raise RuntimeError("DISCORD_TOKEN 환경변수가 비어 있습니다.")
-    bot.run(DISCORD_TOKEN)
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN(또는 DISCORD_TOKEN) 환경변수가 비어 있습니다.")
+    bot.run(BOT_TOKEN)
