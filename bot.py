@@ -1,6 +1,4 @@
-import asyncio
 import datetime
-import hashlib
 import hmac
 import os
 import random
@@ -16,13 +14,13 @@ from flask import Flask
 # =========================================================
 # 1. 환경설정 및 채널/보안 상수
 # =========================================================
-DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "vip_bot.db")
 
 WELCOME_CHANNEL_ID = 1566415614057127936
 RECOMMEND_CHANNEL_ID = 1566416489270087843
 
-AUTH_HASH = os.getenv("BOT_UNLOCK_SHA256", "").strip().lower()
+UNLOCK_PASSWORD = os.getenv("BOT_UNLOCK_PASSWORD", "")
 OWNER_USER_ID = int(os.getenv("OWNER_USER_ID", "0") or "0")
 
 _allowed_raw = os.getenv("ALLOWED_GUILD_IDS", "")
@@ -140,10 +138,9 @@ def unlock_guild(guild_id: int, user_id: int):
 
 
 def verify_password(plain: str) -> bool:
-    if not AUTH_HASH:
+    if not UNLOCK_PASSWORD:
         return False
-    digest = hashlib.sha256(plain.encode("utf-8")).hexdigest()
-    return hmac.compare_digest(digest, AUTH_HASH)
+    return hmac.compare_digest(plain.encode("utf-8"), UNLOCK_PASSWORD.encode("utf-8"))
 
 
 failed_attempts: dict[int, list[float]] = {}
@@ -270,7 +267,6 @@ async def guard_interaction(interaction: discord.Interaction) -> bool:
         await interaction.response.send_message("서버 채널에서만 사용할 수 있어요.", ephemeral=True)
         return False
 
-    # /인증 명령어는 잠금 상태에서도 허용
     if interaction.command and interaction.command.name == "인증":
         return True
 
