@@ -15,17 +15,23 @@ from flask import Flask
 # 1. 환경설정 및 채널/보안 상수
 # =========================================================
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
-DB_PATH = os.getenv("DB_PATH", "vip_bot.db")
+DB_PATH = os.getenv("DB_PATH", "vip_bot.db").strip() or "vip_bot.db"
 
 WELCOME_CHANNEL_ID = 1566415614057127936
 RECOMMEND_CHANNEL_ID = 1566416489270087843
 
-UNLOCK_PASSWORD = os.getenv("BOT_UNLOCK_PASSWORD", "")
-OWNER_USER_ID = int(os.getenv("OWNER_USER_ID", "0") or "0")
+UNLOCK_PASSWORD = os.getenv("BOT_UNLOCK_PASSWORD", "").strip()
+OWNER_USER_ID = int((os.getenv("OWNER_USER_ID", "0") or "0").strip())
 
-_allowed_raw = os.getenv("ALLOWED_GUILD_IDS", "")
+_allowed_raw = os.getenv("ALLOWED_GUILD_IDS", "").strip()
 ALLOWED_GUILD_IDS: set[int] = {
     int(x.strip()) for x in _allowed_raw.split(",") if x.strip().isdigit()
+}
+
+SYNC_COMMANDS_ON_READY = os.getenv("SYNC_COMMANDS_ON_READY", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
 }
 
 MAX_FAILED_ATTEMPTS = 5
@@ -46,8 +52,8 @@ def home():
 
 
 def run_web():
-    port = int(os.getenv("PORT", "10000"))
-    web_app.run(host="0.0.0.0", port=port)
+    port = int((os.getenv("PORT", "10000") or "10000").strip())
+    web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 
 def keep_alive():
@@ -140,7 +146,10 @@ def unlock_guild(guild_id: int, user_id: int):
 def verify_password(plain: str) -> bool:
     if not UNLOCK_PASSWORD:
         return False
-    return hmac.compare_digest(plain.encode("utf-8"), UNLOCK_PASSWORD.encode("utf-8"))
+    candidate = (plain or "").strip()
+    return hmac.compare_digest(
+        candidate.encode("utf-8"), UNLOCK_PASSWORD.encode("utf-8")
+    )
 
 
 failed_attempts: dict[int, list[float]] = {}
@@ -148,7 +157,9 @@ failed_attempts: dict[int, list[float]] = {}
 
 def record_failed_attempt(guild_id: int) -> int:
     now = time.monotonic()
-    history = [t for t in failed_attempts.get(guild_id, []) if now - t < LOCKOUT_SECONDS]
+    history = [
+        t for t in failed_attempts.get(guild_id, []) if now - t < LOCKOUT_SECONDS
+    ]
     history.append(now)
     failed_attempts[guild_id] = history
     return len(history)
@@ -156,7 +167,9 @@ def record_failed_attempt(guild_id: int) -> int:
 
 def remaining_lockout_seconds(guild_id: int) -> int:
     now = time.monotonic()
-    history = [t for t in failed_attempts.get(guild_id, []) if now - t < LOCKOUT_SECONDS]
+    history = [
+        t for t in failed_attempts.get(guild_id, []) if now - t < LOCKOUT_SECONDS
+    ]
     failed_attempts[guild_id] = history
     if len(history) < MAX_FAILED_ATTEMPTS:
         return 0
@@ -164,7 +177,9 @@ def remaining_lockout_seconds(guild_id: int) -> int:
     return max(1, int(LOCKOUT_SECONDS - (now - oldest)))
 
 
-def add_warning_log(guild_id: int, user_id: int, mod_id: int, action: str, reason: str):
+def add_warning_log(
+    guild_id: int, user_id: int, mod_id: int, action: str, reason: str
+):
     now_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
@@ -179,7 +194,9 @@ def add_warning_log(guild_id: int, user_id: int, mod_id: int, action: str, reaso
 
 def get_warning_count(user_id: int) -> int:
     with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute("SELECT count FROM warnings WHERE user_id = ?", (user_id,)).fetchone()
+        row = conn.execute(
+            "SELECT count FROM warnings WHERE user_id = ?", (user_id,)
+        ).fetchone()
         return int(row[0]) if row else 0
 
 
@@ -259,12 +276,19 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 def is_staff(member: discord.Member) -> bool:
     perms = member.guild_permissions
-    return perms.manage_guild or perms.moderate_members or perms.administrator or member.id == OWNER_USER_ID
+    return (
+        perms.manage_guild
+        or perms.moderate_members
+        or perms.administrator
+        or member.id == OWNER_USER_ID
+    )
 
 
 async def guard_interaction(interaction: discord.Interaction) -> bool:
     if interaction.guild is None:
-        await interaction.response.send_message("서버 채널에서만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "서버 채널에서만 사용할 수 있어요.", ephemeral=True
+        )
         return False
 
     if interaction.command and interaction.command.name == "인증":
@@ -284,9 +308,16 @@ bot.tree.interaction_check = guard_interaction
 
 @bot.event
 async def on_guild_join(guild: discord.Guild):
-    if ALLOWED_GUILD_IDS and guild.id not in ALLOWED_GUILD_IDS and not is_guild_unlocked(guild.id):
+    if (
+        ALLOWED_GUILD_IDS
+        and guild.id not in ALLOWED_GUILD_IDS
+        and not is_guild_unlocked(guild.id)
+    ):
         try:
-            if guild.system_channel and guild.system_channel.permissions_for(guild.me).send_messages:
+            if (
+                guild.system_channel
+                and guild.system_channel.permissions_for(guild.me).send_messages
+            ):
                 await guild.system_channel.send(
                     "허가되지 않은 서버입니다. `/인증` 잠금이 해제되지 않아 봇이 퇴장합니다."
                 )
@@ -308,7 +339,8 @@ async def on_guild_join(guild: discord.Guild):
 @bot.event
 async def on_ready():
     init_db()
-    await bot.tree.sync()
+    if SYNC_COMMANDS_ON_READY:
+        await bot.tree.sync()
     if not scheduled_song_recommend.is_running():
         scheduled_song_recommend.start()
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
@@ -322,7 +354,9 @@ async def on_member_join(member: discord.Member):
     if not channel:
         return
     created = member.created_at.astimezone(KST).strftime("%Y-%m-%d %H:%M")
-    joined = (member.joined_at or datetime.datetime.now(KST)).astimezone(KST).strftime("%Y-%m-%d %H:%M")
+    joined = (member.joined_at or datetime.datetime.now(KST)).astimezone(KST).strftime(
+        "%Y-%m-%d %H:%M"
+    )
     embed = discord.Embed(
         title="🎉 VIP UNIVERSE 입장 환영!",
         description=f"{member.mention}님, 환영합니다!",
@@ -336,7 +370,9 @@ async def on_member_join(member: discord.Member):
 # =========================================================
 # 6. 자동 추천곡 스케줄러 (매일 08:00, 15:00 KST)
 # =========================================================
-@tasks.loop(time=[datetime.time(8, 0, tzinfo=KST), datetime.time(15, 0, tzinfo=KST)])
+@tasks.loop(
+    time=[datetime.time(8, 0, tzinfo=KST), datetime.time(15, 0, tzinfo=KST)]
+)
 async def scheduled_song_recommend():
     for guild in bot.guilds:
         if not is_guild_unlocked(guild.id):
@@ -361,11 +397,15 @@ async def auth_cmd(interaction: discord.Interaction, 비밀번호: str):
     assert interaction.guild is not None
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("서버 관리자 권한이 있어야 인증할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "서버 관리자 권한이 있어야 인증할 수 있어요.", ephemeral=True
+        )
         return
 
     if is_guild_unlocked(interaction.guild.id):
-        await interaction.response.send_message("이미 인증이 완료된 서버예요.", ephemeral=True)
+        await interaction.response.send_message(
+            "이미 인증이 완료된 서버예요.", ephemeral=True
+        )
         return
 
     lock_rem = remaining_lockout_seconds(interaction.guild.id)
@@ -387,7 +427,9 @@ async def auth_cmd(interaction: discord.Interaction, 비밀번호: str):
 
     unlock_guild(interaction.guild.id, member.id)
     failed_attempts.pop(interaction.guild.id, None)
-    await interaction.response.send_message("인증 완료! 이제 뱅봇 기능을 사용할 수 있어요.", ephemeral=True)
+    await interaction.response.send_message(
+        "인증 완료! 이제 뱅봇 기능을 사용할 수 있어요.", ephemeral=True
+    )
 
 
 @bot.tree.command(name="오늘의추천", description="빅뱅 추천곡을 즉시 1곡 뽑습니다.")
@@ -400,7 +442,9 @@ async def recommend_now(interaction: discord.Interaction):
 async def quiz_cmd(interaction: discord.Interaction):
     idx = random.randrange(len(QUIZ_QUESTIONS))
     q, a = QUIZ_QUESTIONS[idx]
-    embed = discord.Embed(title=f"❓ 빅뱅 퀴즈 #{idx + 1}/30", description=q, color=discord.Color.gold())
+    embed = discord.Embed(
+        title=f"❓ 빅뱅 퀴즈 #{idx + 1}/30", description=q, color=discord.Color.gold()
+    )
     embed.set_footer(text=f"정답은 ||{a}||")
     await interaction.response.send_message(embed=embed)
 
@@ -409,7 +453,9 @@ async def quiz_cmd(interaction: discord.Interaction):
 @app_commands.describe(멤버="지드래곤 / 태양 / 대성")
 async def vote_cmd(interaction: discord.Interaction, 멤버: str):
     if 멤버 not in VOTE_MEMBERS:
-        await interaction.response.send_message("지드래곤, 태양, 대성 중 하나를 선택해 주세요.", ephemeral=True)
+        await interaction.response.send_message(
+            "지드래곤, 태양, 대성 중 하나를 선택해 주세요.", ephemeral=True
+        )
         return
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
@@ -420,7 +466,9 @@ async def vote_cmd(interaction: discord.Interaction, 멤버: str):
             (interaction.user.id, 멤버),
         )
         conn.commit()
-    await interaction.response.send_message(f"✅ **{멤버}**에 투표가 반영되었어요.", ephemeral=True)
+    await interaction.response.send_message(
+        f"✅ **{멤버}**에 투표가 반영되었어요.", ephemeral=True
+    )
 
 
 @bot.tree.command(name="근태", description="운영진 근태 상태를 변경합니다.")
@@ -428,10 +476,14 @@ async def vote_cmd(interaction: discord.Interaction, 멤버: str):
 async def work_cmd(interaction: discord.Interaction, 상태: str):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
     if 상태 not in {"출근", "퇴근", "자리비움", "복귀"}:
-        await interaction.response.send_message("출근, 퇴근, 자리비움, 복귀 중 하나를 입력해 주세요.", ephemeral=True)
+        await interaction.response.send_message(
+            "출근, 퇴근, 자리비움, 복귀 중 하나를 입력해 주세요.", ephemeral=True
+        )
         return
     now_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
     with sqlite3.connect(DB_PATH) as conn:
@@ -447,25 +499,35 @@ async def work_cmd(interaction: discord.Interaction, 상태: str):
             (member.id, member.display_name, 상태, now_str),
         )
         conn.commit()
-    await interaction.response.send_message(f"📋 {member.mention} 님 상태가 **{상태}**로 기록되었어요.")
+    await interaction.response.send_message(
+        f"📋 {member.mention} 님 상태가 **{상태}**로 기록되었어요."
+    )
 
 
 @bot.tree.command(name="근무자목록", description="현재 등록된 운영진 근태 목록을 봅니다.")
 async def work_list_cmd(interaction: discord.Interaction):
     with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute("SELECT username, status, updated_at FROM work_records ORDER BY updated_at DESC").fetchall()
+        rows = conn.execute(
+            "SELECT username, status, updated_at FROM work_records ORDER BY updated_at DESC"
+        ).fetchall()
     if not rows:
-        await interaction.response.send_message("등록된 근태 기록이 없어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "등록된 근태 기록이 없어요.", ephemeral=True
+        )
         return
     lines = [f"• **{name}** — {status} ({updated})" for name, status, updated in rows]
     await interaction.response.send_message("\n".join(lines))
 
 
 @bot.tree.command(name="공지", description="지정 채널에 공지 임베드를 보냅니다.")
-async def notice_cmd(interaction: discord.Interaction, 채널: discord.TextChannel, 내용: str):
+async def notice_cmd(
+    interaction: discord.Interaction, 채널: discord.TextChannel, 내용: str
+):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
     embed = discord.Embed(title="📢 서버 공지", description=내용, color=discord.Color.blue())
     await 채널.send(embed=embed)
@@ -473,15 +535,21 @@ async def notice_cmd(interaction: discord.Interaction, 채널: discord.TextChann
 
 
 @bot.tree.command(name="경고", description="유저에게 경고를 부여합니다.")
-async def warn_cmd(interaction: discord.Interaction, 대상: discord.Member, 사유: str = "사유 미기재"):
+async def warn_cmd(
+    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "사유 미기재"
+):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
     count = get_warning_count(대상.id) + 1
     set_warning_count(대상.id, count)
     add_warning_log(interaction.guild.id, 대상.id, member.id, "경고부여", 사유)
-    await interaction.response.send_message(f"⚠️ {대상.mention} 님 경고 누적: **{count}회** (사유: {사유})")
+    await interaction.response.send_message(
+        f"⚠️ {대상.mention} 님 경고 누적: **{count}회** (사유: {사유})"
+    )
 
 
 @bot.tree.command(name="경고내역", description="특정 유저의 상세 경고 이력을 조회합니다.")
@@ -497,66 +565,102 @@ async def warn_history_cmd(interaction: discord.Interaction, 대상: discord.Mem
             (interaction.guild.id, 대상.id),
         ).fetchall()
     if not rows:
-        await interaction.response.send_message(f"{대상.mention} 님의 경고 이력이 없어요.", ephemeral=True)
+        await interaction.response.send_message(
+            f"{대상.mention} 님의 경고 이력이 없어요.", ephemeral=True
+        )
         return
-    lines = [f"• [{created}] **{action}** — {reason} (담당: <@{mod_id}>)" for action, reason, mod_id, created in rows]
+    lines = [
+        f"• [{created}] **{action}** — {reason} (담당: <@{mod_id}>)"
+        for action, reason, mod_id, created in rows
+    ]
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(name="경고목록", description="경고가 누적된 유저 목록을 봅니다.")
 async def warn_list_cmd(interaction: discord.Interaction):
     with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute("SELECT user_id, count FROM warnings WHERE count > 0 ORDER BY count DESC").fetchall()
+        rows = conn.execute(
+            "SELECT user_id, count FROM warnings WHERE count > 0 ORDER BY count DESC"
+        ).fetchall()
     if not rows:
-        await interaction.response.send_message("누적 경고가 있는 유저가 없어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "누적 경고가 있는 유저가 없어요.", ephemeral=True
+        )
         return
     lines = [f"• <@{uid}>: **{cnt}회**" for uid, cnt in rows]
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(name="경고차감", description="유저의 경고를 1회 차감합니다.")
-async def warn_minus_cmd(interaction: discord.Interaction, 대상: discord.Member, 사유: str = "경고 차감"):
+async def warn_minus_cmd(
+    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "경고 차감"
+):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
     count = max(0, get_warning_count(대상.id) - 1)
     set_warning_count(대상.id, count)
     add_warning_log(interaction.guild.id, 대상.id, member.id, "경고차감", 사유)
-    await interaction.response.send_message(f"✅ {대상.mention} 님 경고 차감 후 누적: **{count}회**")
+    await interaction.response.send_message(
+        f"✅ {대상.mention} 님 경고 차감 후 누적: **{count}회**"
+    )
 
 
 @bot.tree.command(name="경고초기화", description="유저의 경고를 0으로 초기화합니다.")
-async def warn_reset_cmd(interaction: discord.Interaction, 대상: discord.Member, 사유: str = "경고 초기화"):
+async def warn_reset_cmd(
+    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "경고 초기화"
+):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
     set_warning_count(대상.id, 0)
     add_warning_log(interaction.guild.id, 대상.id, member.id, "경고초기화", 사유)
-    await interaction.response.send_message(f"♻️ {대상.mention} 님 경고가 초기화되었어요.")
+    await interaction.response.send_message(
+        f"♻️ {대상.mention} 님 경고가 초기화되었어요."
+    )
 
 
 @bot.tree.command(name="타임아웃", description="유저를 일정 시간(분) 타임아웃합니다.")
-async def timeout_cmd(interaction: discord.Interaction, 대상: discord.Member, 분: int, 사유: str = "운영진 조치"):
+async def timeout_cmd(
+    interaction: discord.Interaction, 대상: discord.Member, 분: int, 사유: str = "운영진 조치"
+):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
     until = discord.utils.utcnow() + datetime.timedelta(minutes=max(1, 분))
     await 대상.timeout(until, reason=사유)
-    add_warning_log(interaction.guild.id, 대상.id, member.id, f"타임아웃({분}분)", 사유)
+    add_warning_log(
+        interaction.guild.id, 대상.id, member.id, f"타임아웃({분}분)", 사유
+    )
     await interaction.response.send_message(f"⏳ {대상.mention} 님 {분}분 타임아웃 완료.")
 
 
 @bot.tree.command(name="제재", description="유저를 서버에서 추방(킥)합니다.")
-async def sanction_cmd(interaction: discord.Interaction, 대상: discord.Member, 사유: str = "규칙 위반"):
+async def sanction_cmd(
+    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "규칙 위반"
+):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
-    if 대상.id == interaction.guild.owner_id or 대상.guild_permissions.administrator:
-        await interaction.response.send_message("관리자 또는 서버 주인은 제재할 수 없어요.", ephemeral=True)
+    if (
+        대상.id == interaction.guild.owner_id
+        or 대상.guild_permissions.administrator
+    ):
+        await interaction.response.send_message(
+            "관리자 또는 서버 주인은 제재할 수 없어요.", ephemeral=True
+        )
         return
     await 대상.kick(reason=사유)
     add_warning_log(interaction.guild.id, 대상.id, member.id, "제재(추방)", 사유)
@@ -564,37 +668,56 @@ async def sanction_cmd(interaction: discord.Interaction, 대상: discord.Member,
 
 
 @bot.tree.command(name="제재차감", description="제재 이력을 기록으로 차감합니다.")
-async def sanction_minus_cmd(interaction: discord.Interaction, 대상: discord.Member, 사유: str = "제재 차감"):
+async def sanction_minus_cmd(
+    interaction: discord.Interaction, 대상: discord.Member, 사유: str = "제재 차감"
+):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
     add_warning_log(interaction.guild.id, 대상.id, member.id, "제재차감", 사유)
-    await interaction.response.send_message(f"📝 {대상.mention} 님 제재 차감 이력을 남겼어요.", ephemeral=True)
+    await interaction.response.send_message(
+        f"📝 {대상.mention} 님 제재 차감 이력을 남겼어요.", ephemeral=True
+    )
 
 
-@bot.tree.command(name="제재초기화", description="해당 유저의 경고/제재 이력을 초기화합니다.")
+@bot.tree.command(
+    name="제재초기화", description="해당 유저의 경고/제재 이력을 초기화합니다."
+)
 async def sanction_reset_cmd(interaction: discord.Interaction, 대상: discord.Member):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
     set_warning_count(대상.id, 0)
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("DELETE FROM warning_logs WHERE guild_id = ? AND user_id = ?", (interaction.guild.id, 대상.id))
+        conn.execute(
+            "DELETE FROM warning_logs WHERE guild_id = ? AND user_id = ?",
+            (interaction.guild.id, 대상.id),
+        )
         conn.commit()
-    await interaction.response.send_message(f"🧹 {대상.mention} 님 경고 및 제재 이력을 초기화했어요.", ephemeral=True)
+    await interaction.response.send_message(
+        f"🧹 {대상.mention} 님 경고 및 제재 이력을 초기화했어요.", ephemeral=True
+    )
 
 
 @bot.tree.command(name="청소", description="현재 채널의 최근 메시지를 삭제합니다.")
 async def clear_cmd(interaction: discord.Interaction, 개수: int):
     member = interaction.user
     if not isinstance(member, discord.Member) or not is_staff(member):
-        await interaction.response.send_message("운영진만 사용할 수 있어요.", ephemeral=True)
+        await interaction.response.send_message(
+            "운영진만 사용할 수 있어요.", ephemeral=True
+        )
         return
     assert isinstance(interaction.channel, discord.TextChannel)
     deleted = await interaction.channel.purge(limit=max(1, min(개수, 100)))
-    await interaction.response.send_message(f"🗑️ 메시지 {len(deleted)}개를 삭제했어요.", ephemeral=True)
+    await interaction.response.send_message(
+        f"🗑️ 메시지 {len(deleted)}개를 삭제했어요.", ephemeral=True
+    )
 
 
 if __name__ == "__main__":
