@@ -338,12 +338,16 @@ async def on_guild_join(guild: discord.Guild):
 
 @bot.event
 async def on_ready():
-    init_db()
-    if SYNC_COMMANDS_ON_READY:
-        await bot.tree.sync()
-    if not scheduled_song_recommend.is_running():
-        scheduled_song_recommend.start()
-    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    print(f"[READY] Logged in as {bot.user} (ID: {bot.user.id})", flush=True)
+    try:
+        init_db()
+        if SYNC_COMMANDS_ON_READY:
+            synced = await bot.tree.sync()
+            print(f"[SYNC] Global commands synced: {len(synced)}", flush=True)
+        if not scheduled_song_recommend.is_running():
+            scheduled_song_recommend.start()
+    except Exception as e:
+        print(f"[ON_READY ERROR] {type(e).__name__}: {e}", flush=True)
 
 
 @bot.event
