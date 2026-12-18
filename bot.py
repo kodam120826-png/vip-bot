@@ -1,5 +1,6 @@
 import datetime
 import hmac
+import json
 import os
 import random
 import sqlite3
@@ -16,6 +17,11 @@ from flask import Flask
 # =========================================================
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 DB_PATH = os.getenv("DB_PATH", "vip_bot.db").strip() or "vip_bot.db"
+SONGS_FILE = os.getenv("SONGS_FILE", "songs.json").strip() or "songs.json"
+HISTORY_FILE = (
+    os.getenv("HISTORY_FILE", "recommend_history.json").strip()
+    or "recommend_history.json"
+)
 
 WELCOME_CHANNEL_ID = 1566415614057127936
 RECOMMEND_CHANNEL_ID = 1566416489270087843
@@ -214,20 +220,68 @@ def set_warning_count(user_id: int, count: int):
 
 
 # =========================================================
-# 4. 빅뱅 팬덤 데이터 (곡 추천 / 퀴즈 30문제 / 투표)
+# 4. 빅뱅 팬덤 데이터 (옛날 곡 이력/임베드 양식 + 퀴즈 30문제 + 투표)
 # =========================================================
-SONGS = [
-    ("거짓말", "Always"),
-    ("하루하루", "Stand Up"),
-    ("FANTASTIC BABY", "ALIVE"),
-    ("뱅뱅뱅 (BANG BANG BANG)", "MADE"),
-    ("봄여름가을겨울 (Still Life)", "싱글"),
-    ("POWER", "G-DRAGON"),
-    ("HOME SWEET HOME", "G-DRAGON"),
-    ("TOO BAD", "G-DRAGON"),
-    ("눈, 코, 입", "TAEYANG"),
-    ("날개 (DAESUNG)", "DAESUNG"),
+DEFAULT_SONGS = [
+    {"title": "거짓말", "url": ""},
+    {"title": "하루하루", "url": ""},
+    {"title": "FANTASTIC BABY", "url": ""},
+    {"title": "뱅뱅뱅 (BANG BANG BANG)", "url": ""},
+    {"title": "봄여름가을겨울 (Still Life)", "url": ""},
+    {"title": "POWER", "url": ""},
+    {"title": "HOME SWEET HOME", "url": ""},
+    {"title": "TOO BAD", "url": ""},
+    {"title": "눈, 코, 입", "url": ""},
+    {"title": "날개 (DAESUNG)", "url": ""},
 ]
+
+
+def load_songs() -> list[dict]:
+    if os.path.exists(SONGS_FILE):
+        with open(SONGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list) and data:
+                return data
+    return DEFAULT_SONGS
+
+
+def load_history() -> list[str]:
+    if os.path.exists(HISTORY_FILE):
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return data
+    return []
+
+
+def save_history(history: list[str]):
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False, indent=2)
+
+
+def pick_next_song_embed() -> discord.Embed:
+    songs = load_songs()
+    history = load_history()
+    available_songs = [s for s in songs if s.get("title") not in history]
+    if not available_songs:
+        history = []
+        available_songs = songs
+    song = random.choice(available_songs)
+    title = str(song.get("title", "")).strip()
+    url = str(song.get("url", "")).strip()
+    if title:
+        history.append(title)
+        save_history(history)
+
+    embed = discord.Embed(
+        title="🎧 오늘의 빅뱅 추천곡",
+        description=f"오늘 추천해 드릴 곡은 **{title}** 입니다!",
+        color=0xFFD700,
+    )
+    if url:
+        embed.add_field(name="YouTube 링크", value=url, inline=False)
+    return embed
+
 
 QUIZ_QUESTIONS = [
     ("빅뱅의 데뷔 연도는?", "2006년"),
@@ -383,13 +437,7 @@ async def scheduled_song_recommend():
             continue
         channel = guild.get_channel(RECOMMEND_CHANNEL_ID)
         if channel:
-            title, album = random.choice(SONGS)
-            embed = discord.Embed(
-                title="🎧 오늘의 빅뱅 추천곡",
-                description=f"**{title}** (`{album}`)",
-                color=discord.Color.purple(),
-            )
-            await channel.send(embed=embed)
+            await channel.send(embed=pick_next_song_embed())
 
 
 # =========================================================
@@ -436,10 +484,9 @@ async def auth_cmd(interaction: discord.Interaction, 비밀번호: str):
     )
 
 
-@bot.tree.command(name="오늘의추천", description="빅뱅 추천곡을 즉시 1곡 뽑습니다.")
-async def recommend_now(interaction: discord.Interaction):
-    title, album = random.choice(SONGS)
-    await interaction.response.send_message(f"🎧 **{title}** (`{album}`)")
+@bot.tree.command(name="오늘의추천", description="오늘의 빅뱅 추천곡을 수동으로 뽑습니다!")
+async def slash_recommend_song(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=pick_next_song_embed())
 
 
 @bot.tree.command(name="퀴즈", description="빅뱅 팬덤 퀴즈(30문제) 중 1개를 출제합니다.")
